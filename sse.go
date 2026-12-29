@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,13 @@ const (
 	// keeps alive between pushes, so a single large message does not pin
 	// memory for the lifetime of the connection.
 	maxPushBufferRetain = 64 << 10
+
+	// pooledPushSize is the data size above which a push borrows its frame
+	// buffer from framePool instead of using the pusher's own.
+	pooledPushSize = maxPushBufferRetain / 2
+
+	// maxPooledFrame caps the capacity of the buffers kept in framePool.
+	maxPooledFrame = 1 << 20
 
 	// maxStatusErrorBody caps how much of a non-200 response body is
 	// captured into StatusError.Body.
@@ -184,12 +192,30 @@ func (st *readState) release() {
 	}
 }
 
+// moreData reports whether the next line looks like another data (or comment)
+// line. It only inspects bytes br has already buffered, so it never blocks and
+// never invalidates the current line; a wrong guess costs a copy, nothing else.
+func moreData(br *bufio.Reader) bool {
+	if br.Buffered() == 0 {
+		return false
+	}
+	next, _ := br.Peek(1)
+	return next[0] == 'd' || next[0] == ':'
+}
+
 // appendData accumulates one data (or comment) line into msg. The first line
 // is stored directly in msg.Data so single-line messages, by far the common
-// case, never touch the multi-line accumulator.
-func (st *readState) appendData(msg *Message, haveData *bool, value []byte) {
+// case, never touch the multi-line accumulator. When more lines are already
+// known to follow, it goes to the accumulator instead, which saves a string
+// that would be thrown away.
+func (st *readState) appendData(br *bufio.Reader, msg *Message, haveData *bool, value []byte) {
 	if !*haveData {
 		*haveData = true
+		if moreData(br) {
+			st.multi = true
+			st.dataBuf = appendGrow(st.dataBuf[:0], value)
+			return
+		}
 		msg.Data = string(value)
 		return
 	}
@@ -203,6 +229,10 @@ func (st *readState) appendData(msg *Message, haveData *bool, value []byte) {
 	st.dataBuf = append(st.dataBuf, value...)
 }
 
+// readStatePool holds the scratch buffers of ReadMessage, which has no stream
+// object to keep them on. Messages never alias them.
+var readStatePool = sync.Pool{New: func() any { return new(readState) }}
+
 func ReadMessage(r io.Reader) (*Message, error) {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
@@ -210,8 +240,10 @@ func ReadMessage(r io.Reader) (*Message, error) {
 	}
 
 	msg := &Message{}
-	var st readState
-	if err := readMessage(br, msg, &st); err != nil {
+	st := readStatePool.Get().(*readState)
+	err := readMessage(br, msg, st)
+	readStatePool.Put(st)
+	if err != nil {
 		return nil, err
 	}
 	return msg, nil
@@ -279,7 +311,7 @@ func readMessage(br *bufio.Reader, msg *Message, st *readState) error {
 			if len(comment) > 0 && comment[0] == ' ' {
 				comment = comment[1:]
 			}
-			st.appendData(msg, &haveData, comment)
+			st.appendData(br, msg, &haveData, comment)
 		} else {
 			sep := bytes.IndexByte(line, ':')
 			field := line
@@ -295,7 +327,7 @@ func readMessage(br *bufio.Reader, msg *Message, st *readState) error {
 			switch string(field) {
 			case "data":
 				haveMessage = true
-				st.appendData(msg, &haveData, value)
+				st.appendData(br, msg, &haveData, value)
 			case "retry":
 				// reconnection time in milliseconds; ignored unless all digits
 				if ms, ok := parseRetry(value); ok {
@@ -327,7 +359,19 @@ func readMessage(br *bufio.Reader, msg *Message, st *readState) error {
 	}
 }
 
+// minFrameSize is the size of a frame whose data has no line breaks; each
+// line break adds another len("data: "). Reused buffers are checked against it
+// first, so data is only scanned for line breaks when a buffer must grow.
+func minFrameSize(idLen, eventLen, dataLen int) int {
+	return len("id: \nevent: \ndata: \n\n") + idLen + eventLen + dataLen
+}
+
 func WriteMessage(w io.Writer, msg *Message, buf *bytes.Buffer) error {
+	// grow buf itself, so the frame is built in place rather than in a
+	// temporary slice that is then copied into buf
+	if size := minFrameSize(len(msg.Id), len(msg.Event), len(msg.Data)); size > buf.Available() {
+		buf.Grow(size + strings.Count(msg.Data, "\n")*len("data: "))
+	}
 	frame, err := AppendMessage(buf.AvailableBuffer(), bytesOf(msg.Id), msg.Event, bytesOf(msg.Data))
 	if err != nil {
 		return err
@@ -346,13 +390,10 @@ func AppendMessage(dst []byte, id []byte, event string, data []byte) ([]byte, er
 		return dst, ErrInvalidField
 	}
 
-	// For large payloads, pre-size the buffer in one shot instead of paying
-	// repeated grow-and-copy steps. For small payloads the extra scan of
-	// data costs more than it saves, so skip it.
-	if len(data) >= 1024 {
-		size := 1 + len("id: \n") + len(id) + len("event: \n") + len(event) +
-			len(data) + (bytes.Count(data, newline)+1)*len("data: \n")
-		dst = slices.Grow(dst, size)
+	// size the buffer in one shot instead of paying repeated grow-and-copy
+	// steps
+	if size := minFrameSize(len(id), len(event), len(data)); size > cap(dst)-len(dst) {
+		dst = slices.Grow(dst, size+bytes.Count(data, newline)*len("data: "))
 	}
 
 	isComment := true
@@ -415,6 +456,10 @@ func NewComment(data string) *Message {
 
 // pingFrame is the keepalive comment sent on idle connections.
 var pingFrame = []byte(": ping\n\n")
+
+// framePool shares the frame buffers of large pushes between pushers: they are
+// too big to keep one per connection, and too costly to allocate per push.
+var framePool = sync.Pool{New: func() any { return new([]byte) }}
 
 type Pusher interface {
 	Push(msg *Message) error
@@ -515,18 +560,24 @@ func (p *HttpPusher) send(id []byte, event string, data []byte, flush bool) erro
 	p.mux.Lock()
 	defer p.mux.Unlock()
 
-	frame, err := AppendMessage(p.buf[:0], id, event, data)
-	if err != nil {
-		return err
-	}
-	err = p.writeLocked(frame)
-	if cap(frame) <= maxPushBufferRetain {
-		p.buf = frame
+	if len(data) > pooledPushSize {
+		if err := p.writeLargeLocked(id, event, data); err != nil {
+			return err
+		}
 	} else {
-		p.buf = nil
-	}
-	if err != nil {
-		return err
+		frame, err := AppendMessage(p.buf[:0], id, event, data)
+		if err != nil {
+			return err
+		}
+		err = p.writeLocked(frame)
+		if cap(frame) <= maxPushBufferRetain {
+			p.buf = frame
+		} else {
+			p.buf = nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 
 	if flush {
@@ -537,6 +588,21 @@ func (p *HttpPusher) send(id []byte, event string, data []byte, flush bool) erro
 
 	p.active = true
 	return nil
+}
+
+// writeLargeLocked encodes a large message into a pooled buffer and writes
+// it. Must be called with p.mux held.
+func (p *HttpPusher) writeLargeLocked(id []byte, event string, data []byte) error {
+	buf := framePool.Get().(*[]byte)
+	frame, err := AppendMessage((*buf)[:0], id, event, data)
+	if err == nil {
+		err = p.writeLocked(frame)
+	}
+	if cap(frame) <= maxPooledFrame {
+		*buf = frame
+		framePool.Put(buf)
+	}
+	return err
 }
 
 // beginIO marks a connection write as in progress and applies the write
