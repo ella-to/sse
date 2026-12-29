@@ -17,7 +17,7 @@ import (
 	"unsafe"
 )
 
-var LibVersion = "0.2.5"
+var LibVersion = "0.2.7"
 
 const (
 	// defaultReaderSize is the bufio.Reader buffer size used when parsing
